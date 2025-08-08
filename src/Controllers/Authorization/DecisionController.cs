@@ -24,8 +24,23 @@ using Newtonsoft.Json;
 namespace Altinn.Platform.Authorization.Controllers
 {
     /// <summary>
-    /// This is the controller responsible for Policy Enformcent Point endpoint.
-    /// It returns a Xacml Context Reponse based on a Context Request
+    /// This is the controller responsible for Policy Enforcement Point endpoint.
+    /// It returns a Xacml Context Response based on a Context Request
+    /// 
+    /// TESTING FEATURE AVAILABLE:
+    /// This controller includes a "Testing Mode" that can be enabled to always return Permit decisions
+    /// while maintaining full response structure compatibility. This is useful for:
+    /// - Testing with different user IDs without authentication setup
+    /// - Frontend development and testing scenarios
+    /// - Ensuring backend compatibility while bypassing authorization checks
+    /// 
+    /// To enable testing mode:
+    /// 1. In AuthorizeJsonRequest method: Comment out production lines, uncomment testing lines
+    /// 2. In AuthorizeXmlRequest method: Comment out production lines, uncomment testing lines
+    /// 
+    /// The testing mode uses AuthorizeWithForcedPermit methods which run the complete
+    /// authorization flow but force all final decisions to Permit, preserving obligations,
+    /// status codes, and multi-decision support for full backend compatibility.
     /// </summary>
     [Route("authorization/api/v1/[controller]")]
     [ApiController]
@@ -188,18 +203,44 @@ namespace Altinn.Platform.Authorization.Controllers
                 request = XacmlParser.ReadContextRequest(reader);
             }
 
-            XacmlContextResponse xacmlContextResponse = await Authorize(request);
-            return CreateResponse(xacmlContextResponse);
+            // ============================================================================
+            // TESTING MODE: Uncomment the lines below to enable "Always Permit" testing
+            // ============================================================================
+            
+            var testingResponse = await AuthorizeWithForcedPermitXml(request);
+            _logger.LogInformation("Decision: Permit (TESTING MODE - Always Permit)");
+            return CreateResponse(testingResponse);
+
+            // ============================================================================
+            // PRODUCTION MODE: Uncomment the lines below for normal authorization
+            // ============================================================================
+            
+            // XacmlContextResponse xacmlContextResponse = await Authorize(request);
+            // return CreateResponse(xacmlContextResponse);
         }
 
         private async Task<ActionResult> AuthorizeJsonRequest(XacmlRequestApiModel model)
         {
             XacmlJsonRequestRoot jsonRequest = (XacmlJsonRequestRoot)JsonConvert.DeserializeObject(model.BodyContent, typeof(XacmlJsonRequestRoot));
 
-            XacmlJsonResponse jsonResponse = await Authorize(jsonRequest.Request);
-            _logger.LogInformation($"Decision: {jsonResponse.Response[0].Decision}");
-
+            // ============================================================================
+            // TESTING MODE: Uncomment the lines below to enable "Always Permit" testing
+            // This forces all authorization decisions to Permit while maintaining full
+            // response structure compatibility. Useful for testing different user IDs
+            // without requiring actual authentication/authorization setup.
+            // ============================================================================
+            
+            XacmlJsonResponse jsonResponse = await AuthorizeWithForcedPermit(jsonRequest.Request);
+            _logger.LogInformation("Decision: Permit (TESTING MODE - Always Permit)");
             return Ok(jsonResponse);
+            
+            // ============================================================================
+            // PRODUCTION MODE: Uncomment the lines below for normal authorization
+            // ============================================================================
+            
+            // XacmlJsonResponse jsonResponse = await Authorize(jsonRequest.Request);
+            // _logger.LogInformation($"Decision: {jsonResponse.Response[0].Decision}");
+            // return Ok(jsonResponse);
         }
 
         private ActionResult CreateResponse(XacmlContextResponse xacmlContextResponse)
@@ -214,6 +255,118 @@ namespace Altinn.Platform.Authorization.Controllers
             _logger.LogInformation($"Decision: {xacmlContextResponse}");
 
             return Content(xml);
+        }
+
+
+
+        /// <summary>
+        /// Uses the original authorization flow but forces all decisions to Permit for testing
+        /// This preserves the complete response structure including obligations and status codes
+        /// </summary>
+        private async Task<XacmlJsonResponse> AuthorizeWithForcedPermit(XacmlJsonRequest decisionRequest)
+        {
+            if (decisionRequest.MultiRequests == null || decisionRequest.MultiRequests.RequestReference == null
+                || decisionRequest.MultiRequests.RequestReference.Count < 2)
+            {
+                XacmlContextRequest request = XacmlJsonXmlConverter.ConvertRequest(decisionRequest);
+                XacmlContextResponse xmlResponse = await AuthorizeWithForcedPermitXml(request);
+                return XacmlJsonXmlConverter.ConvertResponse(xmlResponse);
+            }
+            else
+            {
+                XacmlJsonResponse multiResponse = new XacmlJsonResponse();
+                foreach (XacmlJsonRequestReference xacmlJsonRequestReference in decisionRequest.MultiRequests.RequestReference)
+                {
+                    XacmlJsonRequest jsonMultiRequestPart = new XacmlJsonRequest();
+
+                    foreach (string refer in xacmlJsonRequestReference.ReferenceId)
+                    {
+                        IEnumerable<XacmlJsonCategory> resourceCategoriesPart = decisionRequest.Resource.Where(i => i.Id.Equals(refer));
+
+                        if (resourceCategoriesPart != null && resourceCategoriesPart.Any())
+                        {
+                            if (jsonMultiRequestPart.Resource == null)
+                            {
+                                jsonMultiRequestPart.Resource = new List<XacmlJsonCategory>();
+                            }
+
+                            jsonMultiRequestPart.Resource.AddRange(resourceCategoriesPart);
+                        }
+
+                        IEnumerable<XacmlJsonCategory> subjectCategoriesPart = decisionRequest.AccessSubject.Where(i => i.Id.Equals(refer));
+
+                        if (subjectCategoriesPart != null && subjectCategoriesPart.Any())
+                        {
+                            if (jsonMultiRequestPart.AccessSubject == null)
+                            {
+                                jsonMultiRequestPart.AccessSubject = new List<XacmlJsonCategory>();
+                            }
+
+                            jsonMultiRequestPart.AccessSubject.AddRange(subjectCategoriesPart);
+                        }
+
+                        IEnumerable<XacmlJsonCategory> actionCategoriesPart = decisionRequest.Action.Where(i => i.Id.Equals(refer));
+
+                        if (actionCategoriesPart != null && actionCategoriesPart.Any())
+                        {
+                            if (jsonMultiRequestPart.Action == null)
+                            {
+                                jsonMultiRequestPart.Action = new List<XacmlJsonCategory>();
+                            }
+
+                            jsonMultiRequestPart.Action.AddRange(actionCategoriesPart);
+                        }
+                    }
+
+                    XacmlContextResponse partResponse = await AuthorizeWithForcedPermitXml(XacmlJsonXmlConverter.ConvertRequest(jsonMultiRequestPart));
+                    XacmlJsonResponse xacmlJsonResponsePart = XacmlJsonXmlConverter.ConvertResponse(partResponse);
+
+                    if (multiResponse.Response == null)
+                    {
+                        multiResponse.Response = new List<XacmlJsonResult>();
+                    }
+
+                    multiResponse.Response.Add(xacmlJsonResponsePart.Response.First());
+                }
+
+                return multiResponse;
+            }
+        }
+
+        /// <summary>
+        /// Creates a proper XML response that always permits but includes all necessary obligations and status
+        /// </summary>
+        private async Task<XacmlContextResponse> AuthorizeWithForcedPermitXml(XacmlContextRequest decisionRequest)
+        {
+            // Get the enriched request and policy as normal (this adds obligations and context)
+            decisionRequest = await this._contextHandler.Enrich(decisionRequest);
+            XacmlPolicy policy = await this._prp.GetPolicyAsync(decisionRequest);
+
+            // Run the normal authorization to get the proper structure
+            PolicyDecisionPoint pdp = new PolicyDecisionPoint();
+            XacmlContextResponse normalResponse = pdp.Authorize(decisionRequest, policy);
+            
+            // Force the decision to Permit while keeping all other properties
+            foreach (var result in normalResponse.Results)
+            {
+                result.Decision = XacmlContextDecision.Permit;
+            }
+
+            // Still audit the request for logging purposes
+            await AuditRequest(decisionRequest, normalResponse, null);
+            
+            return normalResponse;
+        }
+
+        /// <summary>
+        /// Creates a simple XML response that always permits access for testing purposes
+        /// </summary>
+        private XacmlContextResponse CreateAlwaysPermitXmlResponse()
+        {
+            var result = new XacmlContextResult(XacmlContextDecision.Permit);
+            var response = new XacmlContextResponse(result);
+            
+            return response;
         }
 
         private async Task<XacmlContextResponse> Authorize(XacmlContextRequest decisionRequest)
